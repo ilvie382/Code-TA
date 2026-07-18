@@ -1,0 +1,83 @@
+name: ergosense
+description: ErgoSense - Ergonomic Posture and Muscle Monitoring (Offline Mobile)
+
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # Local Storage
+  shared_preferences: ^2.3.2
+  sqflite: ^2.3.3
+  path: ^1.9.0
+  path_provider: ^2.1.5
+  pdf: ^3.10.1
+
+  # State Management
+  provider: ^6.1.1
+
+# On-device ML (Embedded TFLite Models) - NATIVE ONLY
+  # tflite_flutter: ^0.12.1  (disabled for web FFI compatibility)
+
+  # UI Components
+  google_fonts: ^8.0.2
+  fl_chart: ^1.2.0
+  lottie: ^3.0.0
+  flutter_animate: ^4.5.0
+
+  # Utils + ESP32 Bluetooth
+  intl: ^0.20.2
+  permission_handler: ^12.0.1
+  image_picker: ^1.1.2
+  camera: ^0.12.0+1
+
+  # BLE (Android)
+  flutter_reactive_ble: ^5.3.0
+
+
+  # Firebase
+  firebase_core: ^3.6.0
+  firebase_auth: ^5.3.1
+  firebase_database: ^11.1.4
+  cloud_functions: ^5.0.3
+  firebase_storage: ^12.3.3
+  tflite_flutter: ^0.12.1
+  flutter_svg: ^2.3.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  flutter_launcher_icons: ^0.14.4
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/models/
+    - assets/lottie/
+    - assets/images/
+    - assets/images/default_profile.png
+    - assets/images/sensor_15.png
+    - assets/images/calibration_pose.png
+    - assets/models/imu_cnn_model_v4.tflite
+
+  fonts:
+    - family: Syne
+      fonts:
+        - asset: assets/fonts/Syne-Regular.ttf
+        - asset: assets/fonts/Syne-Bold.ttf
+          weight: 700
+        - asset: assets/fonts/Syne-ExtraBold.ttf
+          weight: 800
+    - family: JetBrainsMono
+      fonts:
+        - asset: assets/fonts/JetBrainsMono-Regular.ttf
+        - asset: assets/fonts/JetBrainsMono-Medium.ttf
+          weight: 500
+

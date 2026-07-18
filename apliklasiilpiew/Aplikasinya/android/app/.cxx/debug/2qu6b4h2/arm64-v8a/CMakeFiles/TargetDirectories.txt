@@ -1,0 +1,2 @@
+D:/FolderDownload/ERGOSENSE/Joki-TA/android/app/.cxx/debug/2qu6b4h2/arm64-v8a/CMakeFiles/edit_cache.dir
+D:/FolderDownload/ERGOSENSE/Joki-TA/android/app/.cxx/debug/2qu6b4h2/arm64-v8a/CMakeFiles/rebuild_cache.dir

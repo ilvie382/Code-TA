@@ -1,0 +1,17 @@
+CATATAN: z-score untuk EMG dihitung di Android.
+
+Perubahan yang dilakukan: modul EMG fix dari folder kodinganarduinokhususemgyangfix sudah dipindahkan ke folder combined (program arduino/main.ino/main/) dengan menimpa:
+- program arduino/main.ino/main/emg.cpp
+- program arduino/main.ino/main/emg.h
+
+Catatan arsitektur:
+- Implementasi EMG fix di emg.cpp saat ini masih menghitung z-score on-device (lastZScore/getEMGZScore).
+- Agar sesuai permintaan “z-score dilakukan di Android”, maka Android tetap harus menghitung z-score menggunakan baseline dari kalibrasi.
+
+Yang perlu dijaga di Android:
+- Android harus menerima RMS EMG (atau cukup fitur RMS/EMG yang sama) dan baselineMean/baselineStd dari proses kalibrasi.
+- Android menghitung: z = (rms - baselineMean) / baselineStd.
+
+Jika ingin benar-benar menghilangkan z-score on-device, nanti ubah emg.cpp agar tidak menghitung/ mengirim z-score ke Android (sesuaikan protokol paket).
+
+

@@ -1,0 +1,658 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
+
+import '../services/calibration.dart';
+import '../services/posture_mobile_processing_fixed.dart' as posture;
+import 'emg_frequency_analysis.dart';
+
+// ESP32 BLE UART UUIDs (matching main.ino)
+const String kEspServiceUuid = '12345678-1234-1234-1234-1234567890ab';
+const String kEspTxUuid = 'abcd1234-5678-1234-5678-abcdef123456'; // server -> client (notify)
+const String kEspRxUuid = 'dcba4321-8765-4321-8765-fedcba654321'; // client -> server (write)
+
+class Esp32Packet {
+  final double pitch, roll, yaw;
+  final double emgRaw;
+  final bool isCalibration;
+  final String? calType; // 'IMU' or 'EMG' for calibration packets
+
+  Esp32Packet({
+    required this.pitch,
+    required this.roll,
+    required this.yaw,
+    required this.emgRaw,
+    this.isCalibration = false,
+    this.calType,
+  });
+
+  static Esp32Packet? parse(String raw) {
+    try {
+      final line = raw.trim();
+
+      // Calibration packets: CAL:IMU:p,r,y or CAL:EMG:raw or CAL:READY
+      if (line.startsWith('CAL:')) {
+        final calParts = line.split(':');
+
+        // CAL:READY
+        if (line == 'CAL:READY') {
+          return Esp32Packet(
+            pitch: 0.0,
+            roll: 0.0,
+            yaw: 0.0,
+            emgRaw: 0.0,
+            isCalibration: true,
+            calType: 'READY',
+          );
+        }
+
+        // CAL:IMU:...
+        if (calParts.length >= 4) {
+          final type = calParts[1]; // IMU or EMG
+          final payload = calParts.sublist(2).join(':');
+
+          if (type == 'IMU') {
+            final imu = payload.split(',').map(double.parse).toList();
+            if (imu.length >= 3) {
+              return Esp32Packet(
+                pitch: imu[0],
+                roll: imu[1],
+                yaw: imu[2],
+                emgRaw: 0.0,
+                isCalibration: true,
+                calType: 'IMU',
+              );
+            }
+          } else if (type == 'EMG') {
+            final emgRaw = double.parse(payload);
+            return Esp32Packet(
+              pitch: 0.0,
+              roll: 0.0,
+              yaw: 0.0,
+              emgRaw: emgRaw,
+              isCalibration: true,
+              calType: 'EMG',
+            );
+          }
+        }
+        return null;
+      }
+
+      // Normal data packets: IMU:pitch,roll,yaw|EMG:raw
+      final parts = line.split('|');
+      if (parts.length < 2) return null;
+
+      final imuStr = parts[0].replaceFirst('IMU:', '');
+      final emgStr = parts[1].replaceFirst('EMG:', '').trim();
+
+      final imu = imuStr.split(',').map(double.parse).toList();
+      if (imu.length < 3) return null;
+
+      return Esp32Packet(
+        pitch: imu[0],
+        roll: imu[1],
+        yaw: imu[2],
+        emgRaw: double.parse(emgStr),
+        isCalibration: false,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+class PostureMonitor {
+  final FlutterReactiveBle _ble = FlutterReactiveBle();
+
+  String? _targetId;
+
+  StreamSubscription<ConnectionStateUpdate>? _connectSub;
+  StreamSubscription<List<int>>? _txNotifSub;
+
+  QualifiedCharacteristic? _txChar;
+  QualifiedCharacteristic? _rxChar;
+
+  final StringBuffer _rxBuffer = StringBuffer();
+
+  final StreamController<Map<String, dynamic>> _dataController = StreamController<Map<String, dynamic>>.broadcast();
+  final StreamController<DeviceConnectionState> _connectionStateController = StreamController<DeviceConnectionState>.broadcast();
+  Stream<DeviceConnectionState> get connectionStateStream => _connectionStateController.stream;
+  DeviceConnectionState _lastConnectionState = DeviceConnectionState.disconnected;
+  late final PostureMonitorProcessor _processor;
+
+  CalibrationManager? _calibration;
+
+  DateTime? _lastCalSkipLog;
+
+  bool get isConnected => _txNotifSub != null;
+  bool get isCalibrating => _calibration?.isCalibrating ?? false;
+  CalibrationResult? get lastCalibration => _calibration?.lastResult;
+
+  Stream<Map<String, dynamic>> get dataStream => _dataController.stream;
+
+  PostureMonitor() {
+    _processor = PostureMonitorProcessor(onEmit: emitModule1Data);
+    _processor.connectionStateStream.listen((state) {
+      _connectionStateController.add(state);
+    });
+    _calibration = CalibrationManager(
+      onSendToEsp32: _sendCommand,
+      onAlert: (alert) => debugPrint('[CAL] ${alert.title}: ${alert.message}'),
+      onStateChange: (state) {
+        debugPrint('[CAL] State: $state');
+        if (state == CalibrationState.success && _calibration?.lastResult != null) {
+          _processor.updateCalibration(_calibration!.lastResult!);
+        }
+      },
+    );
+    _init();
+  }
+
+  Future<void> _init() async {
+    await _processor.initialize();
+  }
+
+  Future<bool> _checkPermissions() async {
+    try {
+      if (Platform.isAndroid) {
+        final status = await <Permission>[
+          Permission.bluetoothScan,
+          Permission.bluetoothConnect,
+          Permission.location,
+        ].request();
+        return status.values.every((s) => s.isGranted);
+      }
+      return true;
+    } catch (e) {
+      debugPrint('[PostureMonitor] Permission check error: $e');
+      return false;
+    }
+  }
+
+  Future<bool> connect({String? mac}) async {
+    if (!await _checkPermissions()) {
+      debugPrint('[PostureMonitor] Missing Bluetooth/Location permissions');
+      return false;
+    }
+
+    final target = mac ?? _targetId;
+    if (target == null || target.isEmpty) {
+      debugPrint('[PostureMonitor] No target BLE id provided');
+      return false;
+    }
+
+    _targetId = target;
+
+    final notifCompleter = Completer<bool>();
+
+    try {
+      await _cleanup(full: true);
+      _rxBuffer.clear();
+      _calibration?.resetToIdle();
+      await Future.delayed(const Duration(milliseconds: 500));
+
+      final connectStream = _ble.connectToDevice(
+        id: target,
+        servicesWithCharacteristicsToDiscover: {
+          Uuid.parse(kEspServiceUuid): [
+            Uuid.parse(kEspRxUuid),
+            Uuid.parse(kEspTxUuid),
+          ]
+        },
+        connectionTimeout: const Duration(seconds: 15),
+      );
+
+      _connectSub = connectStream.listen(
+        (update) async {
+          final state = update.connectionState;
+          _lastConnectionState = state;
+          _connectionStateController.add(state);
+
+          if (state == DeviceConnectionState.disconnected) {
+            await _cleanup(full: false);
+            if (!notifCompleter.isCompleted) notifCompleter.complete(false);
+          }
+
+          if (state != DeviceConnectionState.connected) return;
+
+          try {
+            try {
+              await _ble.requestMtu(deviceId: target, mtu: 247);
+            } catch (e) {
+              debugPrint('[PostureMonitor] MTU request failed: $e');
+            }
+
+            _rxChar = QualifiedCharacteristic(
+              deviceId: target,
+              characteristicId: Uuid.parse(kEspRxUuid),
+              serviceId: Uuid.parse(kEspServiceUuid),
+            );
+            _txChar = QualifiedCharacteristic(
+              deviceId: target,
+              characteristicId: Uuid.parse(kEspTxUuid),
+              serviceId: Uuid.parse(kEspServiceUuid),
+            );
+
+            await _txNotifSub?.cancel();
+            _txNotifSub = _ble
+                .subscribeToCharacteristic(_txChar!)
+                .listen(_onNotificationData, onError: (e) {
+              debugPrint('[PostureMonitor] notif error: $e');
+              _cleanup(full: false);
+            });
+
+            if (!notifCompleter.isCompleted) notifCompleter.complete(true);
+          } catch (e) {
+            if (!notifCompleter.isCompleted) notifCompleter.complete(false);
+            debugPrint('[PostureMonitor] connected but setup failed: $e');
+          }
+        },
+        onError: (e) {
+          _lastConnectionState = DeviceConnectionState.disconnected;
+          _connectionStateController.add(DeviceConnectionState.disconnected);
+          _cleanup(full: false);
+          if (!notifCompleter.isCompleted) notifCompleter.complete(false);
+        },
+      );
+
+      return notifCompleter.future.timeout(
+        const Duration(seconds: 20),
+        onTimeout: () {
+          if (!notifCompleter.isCompleted) {
+            _cleanup(full: true);
+            return false;
+          }
+          return true;
+        },
+      );
+    } catch (e) {
+      _lastConnectionState = DeviceConnectionState.disconnected;
+      _connectionStateController.add(DeviceConnectionState.disconnected);
+      debugPrint('[PostureMonitor] connect failed: $e');
+      return false;
+    }
+  }
+
+  Future<void> _cleanup({bool full = false}) async {
+    await _txNotifSub?.cancel();
+    _txNotifSub = null;
+    if (full) {
+      await _connectSub?.cancel();
+      _connectSub = null;
+      _rxChar = null;
+      _txChar = null;
+    }
+  }
+
+  void _sendCommand(String cmd) {
+    final target = _targetId;
+    final rx = _rxChar;
+    if (target == null || rx == null) {
+      return;
+    }
+
+    final msg = '$cmd\n';
+    final bytes = utf8.encode(msg);
+
+    final char = QualifiedCharacteristic(
+      deviceId: target,
+      serviceId: Uuid.parse(kEspServiceUuid),
+      characteristicId: Uuid.parse(kEspRxUuid),
+    );
+
+    _ble
+        .writeCharacteristicWithoutResponse(char, value: bytes)
+        .catchError((e) => debugPrint('[PostureMonitor] write error: $e'));
+  }
+
+  void _onNotificationData(List<int> data) {
+    final chunk = utf8.decode(data, allowMalformed: true);
+    _rxBuffer.write(chunk);
+
+    while (true) {
+      final buf = _rxBuffer.toString();
+      final newlineIndex = buf.indexOf('\n');
+      if (newlineIndex == -1) break;
+
+      final line = buf.substring(0, newlineIndex).trim();
+      final rest = buf.substring(newlineIndex + 1);
+      _rxBuffer.clear();
+      _rxBuffer.write(rest);
+
+      if (line.isEmpty) continue;
+      _handleLine(line);
+    }
+  }
+
+  void _handleLine(String line) {
+    final normalized = line.trim();
+
+    if (normalized.contains('CAL:')) {
+      debugPrint('[RX CAL-LIKE] $normalized');
+      if (normalized.startsWith('CAL:READY')) {
+        final accepted = _calibration?.processCalPacket('CAL:READY') ?? false;
+        debugPrint('[CAL Manager] accepted CAL:READY = $accepted');
+      } else {
+        final accepted = _calibration?.processCalPacket(normalized) ?? false;
+        debugPrint('[CAL Manager] accepted "$normalized" = $accepted');
+      }
+      return;
+    }
+
+    if (line.startsWith('STATUS:')) {
+      debugPrint('[ESP32] Status: $line');
+      return;
+    }
+
+    final calState = _calibration?.state;
+
+    if (calState == CalibrationState.failed) {
+      final now = DateTime.now();
+      _lastCalSkipLog ??= DateTime.fromMillisecondsSinceEpoch(0);
+
+      if (now.difference(_lastCalSkipLog!).inMilliseconds >= 2000) {
+        _lastCalSkipLog = now;
+        debugPrint(
+          '[RX] Blocking data because calibration failed: line=$line | calState=$calState',
+        );
+      }
+      return;
+    }
+
+    if (calState != CalibrationState.success) {
+      final now = DateTime.now();
+      _lastCalSkipLog ??= DateTime.fromMillisecondsSinceEpoch(0);
+
+      if (now.difference(_lastCalSkipLog!).inMilliseconds >= 5000) {
+        _lastCalSkipLog = now;
+        debugPrint(
+          '[RX] Data flowing with calibration state: $calState (isCalibrating=${_calibration?.isCalibrating})',
+        );
+      }
+    }
+
+    _processor.processRawLine(line);
+  }
+
+  void emitModule1Data(Map<String, dynamic> data) {
+    _dataController.add(data);
+  }
+
+  void startCalibration() => _calibration?.startCalibration();
+  void retryCalibration() => _calibration?.retryCalibration();
+
+  void vibrate() => _sendCommand('VIBRATE_ON');
+
+  Future<void> disconnect() async {
+    await _cleanup(full: true);
+    _lastConnectionState = DeviceConnectionState.disconnected;
+    _connectionStateController.add(DeviceConnectionState.disconnected);
+  }
+
+  void dispose() {
+    _dataController.close();
+    _connectionStateController.close();
+    _processor.dispose();
+    _txNotifSub?.cancel();
+    _connectSub?.cancel();
+  }
+}
+
+class PostureMonitorProcessor {
+  final void Function(Map<String, dynamic>)? onEmit;
+
+  final posture.ImuCnnProcessor _imuProcessor = posture.ImuCnnProcessor();
+
+  final List<String> _labelBuffer = [];
+  final List<double> _activationBuffer = [];
+  final int _bufferSize = 50;
+
+  final List<bool> _activationActiveWindow = [];
+  static const int _activationWindowSize = 60;
+  static const int _fatiguedConsecutiveActiveCount = 35;
+
+  final List<double> _emgWindow = [];
+  static const int _emgWindowSize = 100;
+
+  final List<double> _emgFreqWindow = [];
+  static const int _emgFreqWindowSize = 256;
+
+  static const double _packetRateHz = 20.0;
+  final EmgFrequencyAnalyzer _freqAnalyzer = const EmgFrequencyAnalyzer();
+
+  DateTime? _sessionStart;
+  Duration _sessionDuration = Duration.zero;
+
+  double _fatigueDebt = 0.0;
+  static const double _contractionZThresh = 0.8;
+  static const double _accumRate = 0.004;
+  static const double _decayRate = 0.001;
+
+  static const double _fatigueDebtThreshold = 0.6;
+  static const double _zFatiguedThreshold = 2.0;
+
+  final StreamController<DeviceConnectionState> _connectionStateController =
+      StreamController<DeviceConnectionState>.broadcast();
+  Stream<DeviceConnectionState> get connectionStateStream =>
+      _connectionStateController.stream;
+  DeviceConnectionState _lastConnectionState = DeviceConnectionState.disconnected;
+  DeviceConnectionState get lastConnectionState => _lastConnectionState;
+
+  CalibrationResult? _calResult;
+
+  PostureMonitorProcessor({this.onEmit});
+
+  void updateCalibration(CalibrationResult result) {
+    _calResult = result;
+    debugPrint('[Processor] Calibration updated: $result');
+    _imuProcessor.reset();
+  }
+
+  Future<void> initialize() async {
+    await _imuProcessor.loadModel();
+  }
+
+  double _computeEmgZ(double emgRaw) {
+    const double eps = 1e-6;
+
+    _emgWindow.add(emgRaw);
+    if (_emgWindow.length > _emgWindowSize) _emgWindow.removeAt(0);
+
+    double z;
+    if (_calResult != null && _calResult!.isValid) {
+      final baseMean = _calResult!.emgBaselineMean;
+      final baseStd = _calResult!.emgBaselineStd;
+      if (baseStd.abs() > eps) {
+        z = ((emgRaw - baseMean) / baseStd).clamp(-10.0, 10.0);
+      } else {
+        z = 0.0;
+      }
+    } else {
+      double wSum = 0.0;
+      for (final v in _emgWindow) wSum += v;
+      final wMean = _emgWindow.isNotEmpty ? wSum / _emgWindow.length : emgRaw;
+      double vSum = 0.0;
+      for (final v in _emgWindow) vSum += (v - wMean) * (v - wMean);
+      final wStd = _emgWindow.length > 1 ? (vSum / _emgWindow.length) : 1.0;
+      z = ((emgRaw - wMean) / (wStd < eps ? 1.0 : wStd)).clamp(-10.0, 10.0);
+    }
+
+    final absz = z.abs();
+    if (absz > _contractionZThresh) {
+      final normalizedZ =
+          ((absz - _contractionZThresh) / 2.8).clamp(0.0, 1.0);
+      _fatigueDebt =
+          (_fatigueDebt + _accumRate * normalizedZ).clamp(0.0, 1.0);
+    } else {
+      _fatigueDebt = (_fatigueDebt - _decayRate).clamp(0.0, 1.0);
+    }
+
+    return z;
+  }
+
+  double _mapZToActivationLevel(double emgZ) {
+    final absz = emgZ.abs();
+    return ((absz / _zFatiguedThreshold) * 100.0).clamp(0.0, 100.0);
+  }
+
+  void processRawLine(String raw) {
+    final packet = Esp32Packet.parse(raw);
+    if (packet == null) return;
+    if (packet.isCalibration) return;
+
+    final double emgRaw = packet.emgRaw;
+
+    _emgWindow.add(emgRaw);
+    if (_emgWindow.length > _emgWindowSize) _emgWindow.removeAt(0);
+
+    final emgZ = _computeEmgZ(emgRaw);
+    final double activationLevel = _mapZToActivationLevel(emgZ);
+
+    _emgFreqWindow.add(emgRaw);
+    if (_emgFreqWindow.length > _emgFreqWindowSize) {
+      _emgFreqWindow.removeAt(0);
+    }
+
+    double? mnf;
+    double? mdf;
+    if (_emgFreqWindow.length >= 32) {
+      final freq =
+          _freqAnalyzer.compute(samples: _emgFreqWindow, fs: _packetRateHz);
+      mnf = freq?.mnf;
+      mdf = freq?.mdf;
+    }
+
+    final bool isActiveNow = emgZ.abs() >= _contractionZThresh;
+    _activationActiveWindow.add(isActiveNow);
+    if (_activationActiveWindow.length > _activationWindowSize) {
+      _activationActiveWindow.removeAt(0);
+    }
+    final int activeCount = _activationActiveWindow.where((e) => e).length;
+
+    if (isActiveNow) {
+      final normalizedZ =
+          ((emgZ.abs() - _contractionZThresh) / 2.8).clamp(0.0, 1.0);
+      final intensity = normalizedZ;
+      final bool sustained =
+          activeCount >= _fatiguedConsecutiveActiveCount;
+      final accum = sustained ? _accumRate * 1.5 : _accumRate;
+      _fatigueDebt = (_fatigueDebt + accum * intensity).clamp(0.0, 1.0);
+    } else {
+      _fatigueDebt = (_fatigueDebt - _decayRate).clamp(0.0, 1.0);
+    }
+
+    _imuProcessor.addSample(
+      posture.Esp32Packet(
+        pitch: packet.pitch,
+        roll: packet.roll,
+        yaw: packet.yaw,
+        emgRaw: emgRaw,
+      ),
+    );
+
+    final imuDecision = _imuProcessor.infer();
+    final postureConfidence = imuDecision?.confidence ?? 0.0;
+    final classIndex = imuDecision?.classIndex ?? 0;
+    final rawDirection = imuDecision?.label ?? 'upright';
+
+    _labelBuffer.add(rawDirection);
+    if (_labelBuffer.length > _bufferSize) _labelBuffer.removeAt(0);
+    final direction = _getMode(_labelBuffer);
+
+    final now = DateTime.now();
+    _sessionStart ??= now;
+    _sessionDuration = now.difference(_sessionStart!);
+
+    _activationBuffer.add(activationLevel);
+    if (_activationBuffer.length > _bufferSize) {
+      _activationBuffer.removeAt(0);
+    }
+    final smoothedActivation =
+        _activationBuffer.reduce((a, b) => a + b) / _activationBuffer.length;
+
+    final postureStatus = _calculatePostureStatus(direction, postureConfidence);
+    final muscleStatus = _calculateMuscleStatus(
+      emgZ,
+      smoothedActivation,
+      activeCount: activeCount,
+    );
+
+    onEmit?.call({
+      'ts': DateTime.now().toIso8601String(),
+      'last_active': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+      'posture': {
+        'pitch': packet.pitch,
+        'roll': packet.roll,
+        'yaw': packet.yaw,
+        'status': postureStatus,
+        'direction': direction,
+        'angle': packet.pitch.abs().clamp(0, 90),
+        'confidence': postureConfidence,
+        'classIndex': classIndex,
+      },
+      'muscle': {
+        'rms_voltage': emgRaw,
+        'activation_level': smoothedActivation,
+        'status': muscleStatus,
+        'zScore': emgZ,
+        'rms': emgRaw,
+        'mean': null,
+        'std': null,
+        'motionArtifact': null,
+        'skor': (smoothedActivation ~/ 10).toInt(),
+        'uprightDurationSec': _sessionDuration.inSeconds,
+        'fatigueDebt': _fatigueDebt,
+        'mnf': mnf,
+        'mdf': mdf,
+      },
+    });
+  }
+
+  String _getMode(List<String> list) {
+    if (list.isEmpty) return 'upright';
+    final map = <String, int>{};
+    for (var item in list) {
+      map[item] = (map[item] ?? 0) + 1;
+    }
+    return map.entries.reduce((a, b) => a.value > b.value ? a : b).key;
+  }
+
+  String _calculatePostureStatus(String direction, double confidence) {
+    if (direction == 'upright') return 'ideal';
+    if (confidence > 0.6) return 'bad';
+    return 'warning';
+  }
+
+  String _calculateMuscleStatus(
+    double emgZ,
+    double activationLevel, {
+    required int activeCount,
+  }) {
+    final absz = emgZ.abs();
+    final debt = _fatigueDebt;
+
+    final bool sustained = activeCount >= _fatiguedConsecutiveActiveCount;
+    final bool zStrong = absz >= _zFatiguedThreshold;
+
+    if ((zStrong && sustained) ||
+        (debt >= _fatigueDebtThreshold && sustained)) {
+      return 'fatigued';
+    }
+
+    if (absz >= _contractionZThresh || debt >= 0.35) {
+      if (activationLevel >= 35.0) return 'warning';
+    }
+
+    return 'ideal';
+  }
+
+  void dispose() {
+    _connectionStateController.close();
+  }
+}
+

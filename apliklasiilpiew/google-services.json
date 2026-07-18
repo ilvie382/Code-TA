@@ -1,0 +1,30 @@
+{
+  "project_info": {
+    "project_number": "291723302038",
+    "firebase_url": "https://ergosense-40ee2-default-rtdb.asia-southeast1.firebasedatabase.app",
+    "project_id": "ergosense-40ee2",
+    "storage_bucket": "ergosense-40ee2.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:291723302038:android:7838bdb6bf293863721eb7",
+        "android_client_info": {
+          "package_name": "com.example.ergosense"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCa8wPx2yrAozQe5hHrdWVS60s0qjfW0Bg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

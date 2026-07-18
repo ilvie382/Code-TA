@@ -1,0 +1,20 @@
+{
+  "buildFiles": [
+    "C:\\Users\\ASUS\\develop\\flutter\\packages\\flutter_tools\\gradle\\src\\main\\scripts\\CMakeLists.txt"
+  ],
+  "cleanCommandsComponents": [
+    [
+      "C:\\Users\\ASUS\\AppData\\Local\\Android\\Sdk\\cmake\\3.22.1\\bin\\ninja.exe",
+      "-C",
+      "C:\\Users\\ASUS\\Downloads\\Aplikasinya (1)\\Aplikasinya\\android\\app\\.cxx\\debug\\2x4g6q4t\\armeabi-v7a",
+      "clean"
+    ]
+  ],
+  "buildTargetsCommandComponents": [
+    "C:\\Users\\ASUS\\AppData\\Local\\Android\\Sdk\\cmake\\3.22.1\\bin\\ninja.exe",
+    "-C",
+    "C:\\Users\\ASUS\\Downloads\\Aplikasinya (1)\\Aplikasinya\\android\\app\\.cxx\\debug\\2x4g6q4t\\armeabi-v7a",
+    "{LIST_OF_TARGETS_TO_BUILD}"
+  ],
+  "libraries": {}
+}

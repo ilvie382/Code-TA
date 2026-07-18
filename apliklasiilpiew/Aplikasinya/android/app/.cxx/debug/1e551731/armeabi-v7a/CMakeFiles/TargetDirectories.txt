@@ -1,0 +1,2 @@
+C:/Users/aihaf/OneDrive/Documents/codingapp/Aplikasinya/android/app/.cxx/debug/1e551731/armeabi-v7a/CMakeFiles/edit_cache.dir
+C:/Users/aihaf/OneDrive/Documents/codingapp/Aplikasinya/android/app/.cxx/debug/1e551731/armeabi-v7a/CMakeFiles/rebuild_cache.dir

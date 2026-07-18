@@ -1,0 +1,2 @@
+C:/Users/aihaf/OneDrive/Documents/codingapp/Aplikasinya/Aplikasinya/android/app/.cxx/debug/63j5m5r7/arm64-v8a/CMakeFiles/edit_cache.dir
+C:/Users/aihaf/OneDrive/Documents/codingapp/Aplikasinya/Aplikasinya/android/app/.cxx/debug/63j5m5r7/arm64-v8a/CMakeFiles/rebuild_cache.dir

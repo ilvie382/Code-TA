@@ -1,0 +1,2 @@
+C:/Users/ASUS/Downloads/Aplikasinya-20260509T165127Z-3-001/Aplikasinya/android/app/.cxx/release/1r1o2y18/armeabi-v7a/CMakeFiles/edit_cache.dir
+C:/Users/ASUS/Downloads/Aplikasinya-20260509T165127Z-3-001/Aplikasinya/android/app/.cxx/release/1r1o2y18/armeabi-v7a/CMakeFiles/rebuild_cache.dir

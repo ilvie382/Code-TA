@@ -1,0 +1,2 @@
+C:/Users/ASUS/Downloads/Aplikasinya-20260509T165127Z-3-001/Aplikasinya/android/app/.cxx/debug/4c4h4a55/arm64-v8a/CMakeFiles/edit_cache.dir
+C:/Users/ASUS/Downloads/Aplikasinya-20260509T165127Z-3-001/Aplikasinya/android/app/.cxx/debug/4c4h4a55/arm64-v8a/CMakeFiles/rebuild_cache.dir
